@@ -1,0 +1,31 @@
+name: cookie-job
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        description: job json
+        required: true
+concurrency:
+  group: cookie-${{ github.run_id }}
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: deps
+        run: |
+          sudo apt-get update -qq
+          for pkg in aria2 p7zip-full unrar-free 7zip unar; do
+            sudo apt-get install -y --no-install-recommends "$pkg" || true
+          done
+      - name: job
+        env:
+          TASK: ${{ inputs.task }}
+          TASK_KEY: ${{ secrets.RUNNER_TASK_KEY }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          PYTHONUNBUFFERED: "1"
+        run: python3 -u worker.py
