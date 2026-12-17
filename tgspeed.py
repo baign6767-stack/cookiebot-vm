@@ -4,7 +4,7 @@ import asyncio, base64, json, os, sys, time
 from telethon import TelegramClient
 from telethon.errors import FloodWaitError
 from telethon.sessions import StringSession
-from telethon.tl.types import InputDocument
+from telethon.tl.types import InputDocumentFileLocation
 
 API_ID = int(os.environ["TG_API_ID"])
 API_HASH = os.environ["TG_API_HASH"]
@@ -17,7 +17,7 @@ DC = int(DOC.get("dc_id") or 0)
 SIZE = int(DOC["size"])
 BLOCKS = int(os.environ.get("TG_BLOCKS", "8"))  # chunks per iterator call
 
-doc = InputDocument(
+doc = InputDocumentFileLocation(
     id=DOC["doc_id"],
     access_hash=DOC["access_hash"],
     file_reference=base64.b64decode(DOC["file_reference"]),
