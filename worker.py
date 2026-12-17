@@ -741,34 +741,43 @@ def tg_direct_dl(tg, dest, fname, t0):
                     state["abort"] = True
                     return
 
+    def out(s):
+        sys.stdout.write(s + "\n"); sys.stdout.flush()
+
+    async def connect_one(w):
+        tok = str(w.get("token") or "")
+        sess = tg_sessions.get(tok)
+        # Only stored MTProto sessions are used: signing in with a bot token
+        # on every run gets the account FLOOD_WAIT-banned for ~40 minutes,
+        # and a missing session simply falls back to the HTTP relay.
+        if not sess:
+            return None
+        cli = TelegramClient(StringSession(sess), api_id, api_hash,
+                             timeout=8, retry_delay=0.5)
+        try:
+            await cli.connect()
+            await cli.get_me()
+        except Exception as e:
+            out("TG auth skipped (%s): %r" % (tok[-6:], e))
+            try: await cli.disconnect()
+            except Exception: pass
+            return None
+        doc = InputDocumentFileLocation(
+            id=int(w["doc_id"]), access_hash=int(w["access_hash"]),
+            file_reference=base64.b64decode(w["file_reference"]), thumb_size="")
+        return (cli, doc, int(w.get("dc_id") or 1))
+
     async def run():
         clients = []
         senders = []
         try:
-            for w in items:
-                if stop(): return
-                tok = str(w.get("token") or "")
-                sess = tg_sessions.get(tok)
-                # Only stored MTProto sessions are used: signing in with a bot
-                # token on every run gets the account FLOOD_WAIT-banned for
-                # ~40 minutes, and a missing session simply falls back to the
-                # HTTP relay instead.
-                if not sess:
-                    continue
-                cli = TelegramClient(StringSession(sess), api_id, api_hash,
-                                     timeout=8, retry_delay=0.5)
-                try:
-                    await cli.connect()
-                    await cli.get_me()
-                except Exception as e:
-                    sys.stdout.write("TG auth skipped (%s): %r\n" % (tok[-6:], e)); sys.stdout.flush()
-                    try: await cli.disconnect()
-                    except Exception: pass
-                    continue
-                doc = InputDocumentFileLocation(
-                    id=int(w["doc_id"]), access_hash=int(w["access_hash"]),
-                    file_reference=base64.b64decode(w["file_reference"]), thumb_size="")
-                clients.append((cli, doc, int(w.get("dc_id") or 1)))
+            connected = await asyncio.gather(*[connect_one(w) for w in items],
+                                             return_exceptions=True)
+            for r in connected:
+                if isinstance(r, tuple):
+                    clients.append(r)
+                elif isinstance(r, Exception):
+                    out("TG connect error: %r" % (r,))
             if not clients:
                 return
             sys.stdout.write("TG direct: %d tokens, %d connections max, %d chunks of %d KiB, %.1f MB\n"
