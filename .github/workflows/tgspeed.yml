@@ -27,8 +27,8 @@ on:
         description: token limit (0 = all)
         required: false
         default: "0"
-      limit:
-        description: override request throughput limit bytes (unused)
+      skip:
+        description: skip N workers
         required: false
         default: "0"
 
@@ -57,6 +57,8 @@ jobs:
           TG_CONC: ${{ inputs.conc }}
           TG_CONN: ${{ inputs.conns }}
           TG_LIMIT: ${{ inputs.tokens }}
+          TG_SKIP: ${{ inputs.skip }}
+          TG_SESSIONS: ${{ secrets.TG_SESSIONS }}
           TG_DUR: ${{ inputs.dur }}
           TG_CHUNK: ${{ inputs.chunk }}
           TG_BLOCKS: ${{ inputs.blocks }}
