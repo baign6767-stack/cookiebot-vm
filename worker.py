@@ -706,20 +706,19 @@ def tg_direct_dl(tg, dest, fname, t0):
             state["next"] = idx + 1
             off = idx * chunk
             rem = size - off
-            if rem >= chunk: lim = chunk
-            elif rem < 4096: lim = 4096
-            else: lim = (rem // 4096) * 4096
-            want = min(lim, rem)
+            # Telegram accepts a full 1 MiB window even when fewer bytes
+            # remain and returns only the existing tail; odd-sized aligned
+            # limits near EOF are answered with LIMIT_INVALID.
+            lim = chunk
+            want = min(chunk, rem)
             ok = False
             for attempt in range(6):
                 if stop() or state["abort"]: return
                 try:
                     r = await cli._call(sender, GetFileRequest(doc, offset=off, limit=lim))
                     data = r.bytes
-                    if not data or len(data) > want:
+                    if not data or len(data) != want:
                         raise RuntimeError("unexpected chunk len=%d want=%d" % (len(data), want))
-                    if len(data) < want and off + len(data) < size:
-                        raise RuntimeError("short chunk len=%d want=%d" % (len(data), want))
                     os.pwrite(fd, data, off)
                     state["done"] += len(data)
                     state["last"] = time.time()
