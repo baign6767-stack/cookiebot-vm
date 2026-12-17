@@ -750,7 +750,8 @@ def tg_direct_dl(tg, dest, fname, t0):
                 sess = tg_sessions.get(tok)
                 if not sess and not tok:
                     continue
-                cli = TelegramClient(StringSession(sess or None), api_id, api_hash)
+                cli = TelegramClient(StringSession(sess or None), api_id, api_hash,
+                                     timeout=8, retry_delay=0.5)
                 try:
                     await cli.connect()
                     if not sess:
@@ -767,22 +768,33 @@ def tg_direct_dl(tg, dest, fname, t0):
                 clients.append((cli, doc, int(w.get("dc_id") or 1)))
             if not clients:
                 return
-            sends = await asyncio.gather(*[
-                setup(cli, doc, dc) for cli, doc, dc in clients], return_exceptions=True)
-            conns = []
-            for (cli, doc, dc), sl in zip(clients, sends):
-                if isinstance(sl, list):
-                    conns.extend((cli, s, doc, dc) for s in sl)
-            total_conns[0] = len(conns)
-            sys.stdout.write("TG direct: %d tokens, %d connections, %d chunks of %d KiB, %.1f MB\n"
-                             % (len(clients), len(conns), nchunks, chunk // 1024, size / 1e6))
+            sys.stdout.write("TG direct: %d tokens, %d connections max, %d chunks of %d KiB, %.1f MB\n"
+                             % (len(clients), len(clients) * conns_per, nchunks, chunk // 1024, size / 1e6))
             sys.stdout.flush()
+            conns = []
+            tasks = []
+
+            # Connect senders per token sequentially (Telegram limits auth
+            # exports per account) but tokens in parallel, and hand each new
+            # connection its first chunk immediately so the download ramps up
+            # while the remaining senders are still handshaking.
+            async def add_conns(cli, doc, dc):
+                for _ in range(conns_per):
+                    if stop() or state["abort"] or state["next"] >= nchunks:
+                        return
+                    s = await make_sender(cli, dc)
+                    if s is None:
+                        return
+                    conns.append((cli, s, doc, dc))
+                    total_conns[0] = len(conns)
+                    tasks.append(asyncio.create_task(worker(cli, s, doc, dc)))
+
+            await asyncio.gather(*[
+                add_conns(cli, doc, dc) for cli, doc, dc in clients], return_exceptions=True)
             if not conns:
                 state["abort"] = True
                 return
-            await asyncio.gather(*[
-                asyncio.create_task(worker(cli, s, doc, dc)) for cli, s, doc, dc in conns
-            ], return_exceptions=True)
+            await asyncio.gather(*tasks, return_exceptions=True)
             for _round in range(3):
                 if state["done"] >= size or state["abort"] or stop(): break
                 if state["next"] >= nchunks: break
