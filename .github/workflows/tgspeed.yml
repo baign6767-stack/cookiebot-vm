@@ -28,6 +28,14 @@ jobs:
       - uses: actions/checkout@v4
       - name: deps
         run: python3 -m pip install --quiet --disable-pip-version-check telethon
+      - name: netdiag
+        run: |
+          echo "--- ping telegram dc1"
+          for ip in 149.154.175.50 149.154.175.56 149.154.167.50; do ping -c 3 -W 2 $ip 2>&1 | tail -2 || true; done
+          echo "--- curl connect time to dc1"
+          for ip in 149.154.175.50 149.154.175.56; do curl -s -k -o /dev/null --connect-timeout 5 -w "$ip connect=%{time_connect} total=%{time_total}\n" https://$ip/ || true; done
+          echo "--- bulk net"
+          for u in "https://speed.cloudflare.com/__down?bytes=104857600" "https://proof.ovh.net/files/100Mb.dat" "https://ash-speed.hetzner.com/100MB.bin" "https://fra-speed.hetzner.com/100MB.bin"; do curl -s -L -o /dev/null --max-time 10 -w "$u code=%{http_code} size=%{size_download} speed=%{speed_download}\n" "$u" || true; done
       - name: speed
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
