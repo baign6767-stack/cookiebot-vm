@@ -39,7 +39,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: deps
-        run: python3 -m pip install --quiet --disable-pip-version-check telethon
+        run: python3 -m pip install --quiet --disable-pip-version-check telethon cryptg
       - name: netdiag
         run: |
           echo "--- ping telegram dc1"
