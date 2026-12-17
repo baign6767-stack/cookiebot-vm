@@ -1,0 +1,42 @@
+name: tg-speed
+
+on:
+  workflow_dispatch:
+    inputs:
+      conc:
+        description: concurrent iterators per token
+        required: false
+        default: "4"
+      dur:
+        description: seconds
+        required: false
+        default: "12"
+      chunk:
+        description: request size bytes
+        required: false
+        default: "1048576"
+      blocks:
+        description: chunks per iterator call
+        required: false
+        default: "8"
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: deps
+        run: python3 -m pip install --quiet --disable-pip-version-check telethon
+      - name: speed
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_TOKENS: ${{ secrets.TG_TOKENS }}
+          TG_DOC: ${{ secrets.TG_DOC }}
+          TG_CONC: ${{ inputs.conc }}
+          TG_DUR: ${{ inputs.dur }}
+          TG_CHUNK: ${{ inputs.chunk }}
+          TG_BLOCKS: ${{ inputs.blocks }}
+          PYTHONUNBUFFERED: "1"
+        run: python3 -u tgspeed.py
