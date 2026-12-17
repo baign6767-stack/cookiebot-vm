@@ -634,6 +634,213 @@ def resolve(url):
             re.sub(r'[\\/:*?"<>|]+', "_", pick["name"])[:100],
             int(pick.get("size") or 0), None)
 
+def tg_direct_dl(tg, dest, fname, t0):
+    """Pull the archive straight from Telegram's file DC.
+
+    The bot resolves the document once per streaming token (Telegram scopes
+    access_hash/file_reference to the account) and seals those coordinates
+    into the task. Each token opens several independent MTProto connections
+    to the file DC, so the runner reads from Telegram at datacenter speed
+    instead of through the host's long-haul relay link."""
+    import asyncio, base64, threading
+    from telethon import TelegramClient, errors as tg_errors
+    from telethon.sessions import StringSession
+    from telethon.tl.functions.upload import GetFileRequest
+    from telethon.tl.types import InputDocumentFileLocation
+
+    tg_sessions = json.loads(os.environ.get("TG_SESSIONS") or "{}")
+    api_id = int(os.environ.get("TG_API_ID") or tg.get("api_id") or 0)
+    api_hash = os.environ.get("TG_API_HASH") or tg.get("api_hash") or ""
+    size = int(tg.get("size") or 0)
+    items = tg.get("workers") or []
+    if size <= 0 or not items or not api_id or not api_hash:
+        return None
+    conns_per = int(os.environ.get("TG_CONNS_PER_TOKEN") or 4)
+    chunk = 1 << 20
+    nchunks = (size + chunk - 1) // chunk
+    dest = Path(dest); dest.mkdir(parents=True, exist_ok=True)
+    out_name = fname or tg.get("name") or "archive.bin"
+    tgt = dest / out_name
+    fd = os.open(str(tgt), os.O_RDWR | os.O_CREAT | os.O_TRUNC)
+    try:
+        os.posix_fallocate(fd, 0, size)
+    except Exception:
+        try: os.ftruncate(fd, size)
+        except Exception: pass
+
+    state = {"next": 0, "done": 0, "fails": 0, "abort": False, "last": time.time()}
+    errs = {}
+    total_conns = [0]
+
+    def note(key):
+        errs[key] = errs.get(key, 0) + 1
+
+    async def make_sender(cli, dc):
+        last = None
+        for i in range(5):
+            if stop() or state["abort"]: return None
+            try:
+                return await cli._create_exported_sender(dc)
+            except tg_errors.FloodWaitError as e:
+                last = e
+                await asyncio.sleep(min(e.seconds + 0.5, 12))
+            except Exception as e:
+                last = e
+                await asyncio.sleep(0.3 * (i + 1))
+        sys.stdout.write("TG sender failed: %r\n" % (last,)); sys.stdout.flush()
+        return None
+
+    async def setup(cli, doc, dc):
+        out = []
+        for _ in range(conns_per):
+            s = await make_sender(cli, dc)
+            if s is None: break
+            out.append(s)
+        return out
+
+    async def worker(cli, sender, doc, dc):
+        while True:
+            if stop() or state["abort"]: return
+            idx = state["next"]
+            if idx >= nchunks: return
+            state["next"] = idx + 1
+            off = idx * chunk
+            rem = size - off
+            if rem >= chunk: lim = chunk
+            elif rem < 4096: lim = 4096
+            else: lim = (rem // 4096) * 4096
+            want = min(lim, rem)
+            ok = False
+            for attempt in range(6):
+                if stop() or state["abort"]: return
+                try:
+                    r = await cli._call(sender, GetFileRequest(doc, offset=off, limit=lim))
+                    data = r.bytes
+                    if not data or len(data) > want:
+                        raise RuntimeError("unexpected chunk len=%d want=%d" % (len(data), want))
+                    if len(data) < want and off + len(data) < size:
+                        raise RuntimeError("short chunk len=%d want=%d" % (len(data), want))
+                    os.pwrite(fd, data, off)
+                    state["done"] += len(data)
+                    state["last"] = time.time()
+                    ok = True
+                    break
+                except tg_errors.FloodWaitError as e:
+                    note("FLOOD_WAIT")
+                    await asyncio.sleep(min(e.seconds + 0.5, 15))
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    note("%s: %s" % (type(e).__name__, str(e)[:90]))
+                    await asyncio.sleep(0.25 * (attempt + 1))
+                    ns = await make_sender(cli, dc)
+                    if ns is not None:
+                        sender = ns
+            if not ok:
+                state["fails"] += 1
+                if state["fails"] >= 6:
+                    state["abort"] = True
+                    return
+
+    async def run():
+        clients = []
+        try:
+            for w in items:
+                if stop(): return
+                tok = str(w.get("token") or "")
+                sess = tg_sessions.get(tok)
+                if not sess and not tok:
+                    continue
+                cli = TelegramClient(StringSession(sess or None), api_id, api_hash)
+                try:
+                    await cli.connect()
+                    if not sess:
+                        await cli.sign_in(bot_token=tok)
+                    await cli.get_me()
+                except Exception as e:
+                    sys.stdout.write("TG auth skipped (%s): %r\n" % (tok[-6:], e)); sys.stdout.flush()
+                    try: await cli.disconnect()
+                    except Exception: pass
+                    continue
+                doc = InputDocumentFileLocation(
+                    id=int(w["doc_id"]), access_hash=int(w["access_hash"]),
+                    file_reference=base64.b64decode(w["file_reference"]), thumb_size="")
+                clients.append((cli, doc, int(w.get("dc_id") or 1)))
+            if not clients:
+                return
+            sends = await asyncio.gather(*[
+                setup(cli, doc, dc) for cli, doc, dc in clients], return_exceptions=True)
+            conns = []
+            for (cli, doc, dc), sl in zip(clients, sends):
+                if isinstance(sl, list):
+                    conns.extend((cli, s, doc, dc) for s in sl)
+            total_conns[0] = len(conns)
+            sys.stdout.write("TG direct: %d tokens, %d connections, %d chunks of %d KiB, %.1f MB\n"
+                             % (len(clients), len(conns), nchunks, chunk // 1024, size / 1e6))
+            sys.stdout.flush()
+            if not conns:
+                state["abort"] = True
+                return
+            await asyncio.gather(*[
+                asyncio.create_task(worker(cli, s, doc, dc)) for cli, s, doc, dc in conns
+            ], return_exceptions=True)
+            for _round in range(3):
+                if state["done"] >= size or state["abort"] or stop(): break
+                if state["next"] >= nchunks: break
+                await asyncio.gather(*[
+                    asyncio.create_task(worker(cli, s, doc, dc)) for cli, s, doc, dc in conns
+                ], return_exceptions=True)
+        finally:
+            for cli, _doc, _dc in clients:
+                try: await cli.disconnect()
+                except Exception: pass
+
+    done_evt = threading.Event()
+
+    def reporter():
+        last_t = time.time(); last_d = 0
+        while not done_evt.wait(1.0):
+            now_t = time.time(); d = state["done"]
+            if now_t - state["last"] > 35 and d < size:
+                state["abort"] = True
+            if d == last_d and now_t - last_t < 2.0:
+                continue
+            spd = max(0.0, (d - last_d) / max(1e-6, now_t - last_t))
+            last_t, last_d = now_t, d
+            pct_dl = 4 + int(d * 26 // max(1, size))
+            st("download", pct_dl, got=fs(d), total=fs(size),
+               speed=fs(spd) + "/s", elapsed=ft(now_t - t0), file=out_name, size=size,
+               engine="telegram-direct (%d conns)" % total_conns[0])
+
+    rep = threading.Thread(target=reporter, daemon=True)
+    rep.start()
+    ok = False
+    try:
+        loop = asyncio.new_event_loop()
+        try:
+            loop.run_until_complete(run())
+        finally:
+            loop.close()
+        ok = state["done"] >= size and not stop()
+    except Exception as e:
+        sys.stdout.write("TG DIRECT EXCEPTION: %r\n" % (e,)); sys.stdout.flush()
+    finally:
+        done_evt.set()
+        rep.join(timeout=2)
+        try: os.close(fd)
+        except Exception: pass
+    for k, v in list(errs.items())[:8]:
+        sys.stdout.write("TG err x%d: %s\n" % (v, k)); sys.stdout.flush()
+    if not ok:
+        sys.stdout.write("TG direct incomplete: %d/%d bytes errs=%d fails=%d abort=%s\n"
+                         % (state["done"], size, sum(errs.values()), state["fails"], state["abort"]))
+        sys.stdout.flush()
+        try: tgt.unlink(missing_ok=True)
+        except Exception: pass
+        return None
+    st("download", 30, got=fs(size), total=fs(size), elapsed=ft(time.time() - t0), file=out_name, size=size)
+    return str(tgt)
+
 def download(url):
     dest = WORK / "dl"; dest.mkdir(parents=True, exist_ok=True)
     _state["err"] = None
@@ -646,6 +853,22 @@ def download(url):
                        size=fs(os.path.getsize(cand)),
                        msg="same link — reusing the archive already on this VM")
                     return Path(cand)
+    t0 = time.time()
+    tg = _TASK_.get("tg") if isinstance(_TASK_, dict) else None
+    if isinstance(tg, dict) and "/dl/" in url:
+        try:
+            found = tg_direct_dl(tg, dest, tg.get("name") or None, t0)
+        except Exception as e:
+            sys.stdout.write("TG direct crashed: %r\n" % (e,)); sys.stdout.flush()
+            found = None
+        if found and os.path.isfile(found) and os.path.getsize(found) > 0:
+            try: marker.write_text(url)
+            except Exception: pass
+            st("downloaded", 30, file=Path(found).name, size=fs(os.path.getsize(found)),
+               dl_time=ft(time.time() - t0), engine="telegram-direct")
+            return Path(found)
+        sys.stdout.write("TG direct unavailable, falling back to relay HTTP\n")
+        sys.stdout.flush()
     src, fname, fsize, err = resolve(url)
     if err:
         _state["err"] = err
@@ -680,10 +903,10 @@ def download(url):
         split_count = 96 if is_internal else 16
     engine_name = "aria2c (%d-stream falloc)" % split_count if use_aria else "fast-parallel"
     st("download", 4, engine=engine_name, file=fname, size=fsize)
-    t0 = time.time()
     found = None
     if use_aria:
-        cmd = [ "aria2c", "--dir", str(dest), f"--split={split_count}", f"--max-connection-per-server={split_count}",
+        aria_conn = max(1, min(16, split_count))
+        cmd = [ "aria2c", "--dir", str(dest), f"--split={split_count}", f"--max-connection-per-server={aria_conn}",
                 "--file-allocation=falloc",
                 "--disk-cache=64M", "--socket-recv-buffer-size=4M",
                 "--min-split-size=256K",
