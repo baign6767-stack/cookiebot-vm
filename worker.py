@@ -743,6 +743,7 @@ def tg_direct_dl(tg, dest, fname, t0):
 
     async def run():
         clients = []
+        senders = []
         try:
             for w in items:
                 if stop(): return
@@ -785,6 +786,7 @@ def tg_direct_dl(tg, dest, fname, t0):
                     s = await make_sender(cli, dc)
                     if s is None:
                         return
+                    senders.append(s)
                     conns.append((cli, s, doc, dc))
                     total_conns[0] = len(conns)
                     tasks.append(asyncio.create_task(worker(cli, s, doc, dc)))
@@ -802,6 +804,9 @@ def tg_direct_dl(tg, dest, fname, t0):
                     asyncio.create_task(worker(cli, s, doc, dc)) for cli, s, doc, dc in conns
                 ], return_exceptions=True)
         finally:
+            for s in senders:
+                try: await s.disconnect()
+                except Exception: pass
             for cli, _doc, _dc in clients:
                 try: await cli.disconnect()
                 except Exception: pass
@@ -830,7 +835,11 @@ def tg_direct_dl(tg, dest, fname, t0):
         loop = asyncio.new_event_loop()
         try:
             loop.run_until_complete(run())
+            loop.run_until_complete(loop.shutdown_asyncgens())
         finally:
+            pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+            for t in pending:
+                t.cancel()
             loop.close()
         ok = state["done"] >= size and not stop()
     except Exception as e:
