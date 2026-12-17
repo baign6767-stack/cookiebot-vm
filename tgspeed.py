@@ -21,6 +21,7 @@ doc = InputDocumentFileLocation(
     id=DOC["doc_id"],
     access_hash=DOC["access_hash"],
     file_reference=base64.b64decode(DOC["file_reference"]),
+    thumb_size="",
 )
 
 stop_evt = None
