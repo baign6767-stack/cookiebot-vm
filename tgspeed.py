@@ -16,7 +16,8 @@ WORKERS = DOC.get("workers") or [
     for t in TOKENS
 ]
 DUR = float(os.environ.get("TG_DUR", "12"))
-CONC = int(os.environ.get("TG_CONC", "4"))
+CONC = int(os.environ.get("TG_CONC", "1"))
+CONN = int(os.environ.get("TG_CONN", "1"))
 CHUNK = int(os.environ.get("TG_CHUNK", str(1 << 20)))
 DC = int(DOC.get("dc_id") or 0)
 SIZE = int(DOC["size"])
@@ -72,12 +73,15 @@ async def main():
     stop_evt = asyncio.Event()
     lock = asyncio.Lock()
     clients = []
-    for i, w in enumerate(WORKERS):
+    async def mk(w):
         cli = TelegramClient(StringSession(), API_ID, API_HASH)
         await cli.connect()
         await cli.sign_in(bot_token=w["token"])
-        clients.append((cli, make_doc(w), int(w.get("dc_id") or DC or 0)))
-    print("clients=%d conc=%d chunk=%d dc=%s dur=%ss" % (len(clients), CONC, CHUNK, DC, DUR), flush=True)
+        return (cli, make_doc(w), int(w.get("dc_id") or DC or 0))
+    jobs = [mk(w) for w in WORKERS for _ in range(CONN)]
+    for c in await asyncio.gather(*jobs):
+        clients.append(c)
+    print("clients=%d conns=%d conc=%d chunk=%d dc=%s dur=%ss" % (len(clients), CONN, CONC, CHUNK, DC, DUR), flush=True)
     tasks = []
     nw = len(clients) * CONC
     for i, (cli, doc, wdc) in enumerate(clients):
