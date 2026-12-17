@@ -22,8 +22,12 @@ WORKERS = DOC.get("workers") or [
     for t in TOKENS
 ]
 LIMIT = int(os.environ.get("TG_LIMIT", "0"))  # 0 = all tokens
+SKIP = int(os.environ.get("TG_SKIP", "0"))
+if SKIP:
+    WORKERS = WORKERS[SKIP:]
 if LIMIT:
     WORKERS = WORKERS[:LIMIT]
+SESSIONS = json.loads(os.environ.get("TG_SESSIONS") or "{}")
 DUR = float(os.environ.get("TG_DUR", "12"))
 CONC = int(os.environ.get("TG_CONC", "1"))  # iterators per connection
 CONN = int(os.environ.get("TG_CONN", "4"))  # independent connections per token
@@ -92,12 +96,19 @@ async def main():
     t_boot = time.time()
     clients = []
     for i, w in enumerate(WORKERS):
-        cli = TelegramClient(StringSession(), API_ID, API_HASH)
+        sess = SESSIONS.get(w["token"])
+        cli = TelegramClient(StringSession(sess or None), API_ID, API_HASH)
         await cli.connect()
+        if not sess:
+            try:
+                await cli.sign_in(bot_token=w["token"])
+            except Exception as e:
+                print("sign_in token#%d failed: %r" % (i, e), flush=True)
+                continue
         try:
-            await cli.sign_in(bot_token=w["token"])
+            await cli.get_me()
         except Exception as e:
-            print("sign_in token#%d failed: %r" % (i, e), flush=True)
+            print("session token#%d invalid: %r" % (i, e), flush=True)
             continue
         clients.append((cli, make_doc(w), int(w.get("dc_id") or 1)))
     conns = []
