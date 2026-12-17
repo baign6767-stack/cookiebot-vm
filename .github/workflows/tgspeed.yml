@@ -20,9 +20,17 @@ on:
         required: false
         default: "8"
       conns:
-        description: independent sessions per token
+        description: independent connections per token
         required: false
-        default: "1"
+        default: "4"
+      tokens:
+        description: token limit (0 = all)
+        required: false
+        default: "0"
+      limit:
+        description: override request throughput limit bytes (unused)
+        required: false
+        default: "0"
 
 jobs:
   run:
@@ -48,6 +56,7 @@ jobs:
           TG_DOC: ${{ secrets.TG_DOC }}
           TG_CONC: ${{ inputs.conc }}
           TG_CONN: ${{ inputs.conns }}
+          TG_LIMIT: ${{ inputs.tokens }}
           TG_DUR: ${{ inputs.dur }}
           TG_CHUNK: ${{ inputs.chunk }}
           TG_BLOCKS: ${{ inputs.blocks }}
