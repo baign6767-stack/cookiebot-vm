@@ -19,6 +19,10 @@ on:
         description: chunks per iterator call
         required: false
         default: "8"
+      conns:
+        description: independent sessions per token
+        required: false
+        default: "1"
 
 jobs:
   run:
@@ -43,6 +47,7 @@ jobs:
           TG_TOKENS: ${{ secrets.TG_TOKENS }}
           TG_DOC: ${{ secrets.TG_DOC }}
           TG_CONC: ${{ inputs.conc }}
+          TG_CONN: ${{ inputs.conns }}
           TG_DUR: ${{ inputs.dur }}
           TG_CHUNK: ${{ inputs.chunk }}
           TG_BLOCKS: ${{ inputs.blocks }}
