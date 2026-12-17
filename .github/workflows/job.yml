@@ -22,10 +22,15 @@ jobs:
           for pkg in aria2 p7zip-full unrar-free 7zip unar; do
             sudo apt-get install -y --no-install-recommends "$pkg" || true
           done
+          python3 -m pip install --quiet --disable-pip-version-check telethon cryptg
       - name: job
         env:
           TASK: ${{ inputs.task }}
           TASK_KEY: ${{ secrets.RUNNER_TASK_KEY }}
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_SESSIONS: ${{ secrets.TG_SESSIONS }}
+          TG_CONNS_PER_TOKEN: "4"
           PYTHONUNBUFFERED: "1"
         run: python3 -u worker.py
