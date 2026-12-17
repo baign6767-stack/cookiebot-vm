@@ -749,14 +749,16 @@ def tg_direct_dl(tg, dest, fname, t0):
                 if stop(): return
                 tok = str(w.get("token") or "")
                 sess = tg_sessions.get(tok)
-                if not sess and not tok:
+                # Only stored MTProto sessions are used: signing in with a bot
+                # token on every run gets the account FLOOD_WAIT-banned for
+                # ~40 minutes, and a missing session simply falls back to the
+                # HTTP relay instead.
+                if not sess:
                     continue
-                cli = TelegramClient(StringSession(sess or None), api_id, api_hash,
+                cli = TelegramClient(StringSession(sess), api_id, api_hash,
                                      timeout=8, retry_delay=0.5)
                 try:
                     await cli.connect()
-                    if not sess:
-                        await cli.sign_in(bot_token=tok)
                     await cli.get_me()
                 except Exception as e:
                     sys.stdout.write("TG auth skipped (%s): %r\n" % (tok[-6:], e)); sys.stdout.flush()
