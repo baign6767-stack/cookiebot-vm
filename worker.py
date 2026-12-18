@@ -1,6 +1,6 @@
 
 import base64, glob, hashlib, json, multiprocessing, os, platform, queue, re, shutil, signal, socket, subprocess, sys, threading, time, zipfile
-from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, as_completed, wait, FIRST_COMPLETED
+from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
@@ -894,33 +894,6 @@ def tg_direct_dl(tg, dest, fname, t0, progress_cb=None, publish=True,
     if publish:
         st("download", 30, got=fs(size), total=fs(size), elapsed=ft(time.time() - t0), file=out_name, size=size)
     return str(tgt)
-
-def _tg_direct_child(tg, dest, out_name, use_items, t0, progress_path):
-    """One batch direct-TG pull in its own process.
-
-    Batch mode runs two files at once. Two Telethon asyncio loops in threads
-    of the same interpreter fight over the GIL and together pull only about
-    half of what one loop can do; separate processes give each half of the
-    tokens its own core and avoid that contention. Progress is written to a
-    small file (only about once per second) so the parent can aggregate it
-    without sharing a locked object across the spawn boundary."""
-    written = [0]
-    def cb(n):
-        written[0] += n
-        try:
-            Path(progress_path).write_text(str(written[0]))
-        except Exception:
-            pass
-    try:
-        found = tg_direct_dl(tg, dest, out_name, t0,
-                             progress_cb=cb, publish=False,
-                             workers=use_items)
-        if found:
-            return found
-    except Exception as e:
-        sys.stdout.write("batch TG child crashed for %s: %r\n" % (out_name, e))
-        sys.stdout.flush()
-    return None
 
 def download(url):
     dest = WORK / "dl"; dest.mkdir(parents=True, exist_ok=True)
@@ -3516,7 +3489,7 @@ def prefer_direct(url, fallback):
 
 
 def batch_download(files):
-    """Download every file of the batch, up to two files from Telegram at once.
+    """Download every file of the batch with BATCH_DL_WORKERS parallel threads.
 
     One aggregate progress line is published for the whole set: bytes pulled,
     the total size and how many files are already on disk."""
@@ -3541,6 +3514,11 @@ def batch_download(files):
     stop_pub = threading.Event()
     # The rate the card shows: measured over the last couple of seconds.
     cur_rate = [0.0]
+    # At most two batch files pull from Telegram at once and each gets half of
+    # the streaming tokens, keeping the total MTProto connection count bounded.
+    tg_slots = queue.Queue()
+    for _slot in range(2):
+        tg_slots.put(_slot)
 
     def publisher():
         """One aggregate progress line for the whole set.
@@ -3585,46 +3563,72 @@ def batch_download(files):
                  batch_total=fs(total_bytes) if total_bytes else "?")
             stop_pub.wait(2.0)
 
-    def mark_done(label):
-        with lock:
-            done_files[0] += 1
-            got = done_bytes[0]
-            fin = done_files[0]
-            last_file[0] = label
-        el = max(0.001, time.time() - t0)
-        pct = int(got * 68 // total_bytes) if total_bytes else int(fin * 68 // max(1, len(files)))
-        tick("batch_download", min(pct, 68),
-             files_done=fin, files_total=len(files),
-             got=fs(got), total=fs(total_bytes) if total_bytes else "?",
-             speed=(fs(cur_rate[0]) + "/s") if cur_rate[0] > 0 else "-",
-             elapsed=ft(el), file=label,
-             batch_files="%d/%d" % (fin, len(files)),
-             batch_total=fs(total_bytes) if total_bytes else "?")
-
-    def http_file(idx, spec, fixed_label=None):
-        base = spec.get("name") or ("file_%d.bin" % (idx + 1))
-        label = fixed_label or base
+    def one(idx, spec):
         url = prefer_direct(spec.get("url"), spec.get("fallback_url"))
         if not url:
-            errors[idx] = "no download url"
-            mark_done(label)
             return
+        name = spec.get("name") or ""
+        tg = spec.get("tg")
         file_bytes = [0]
+        label = [name or ("file_%d.bin" % (idx + 1))]
 
         def cb(n):
             with lock:
                 done_bytes[0] += n
                 file_bytes[0] += n
-                last_file[0] = label
+                last_file[0] = label[0]
                 last_byte[0] = time.time()
 
-        try:
-            src, fname, fsize, err = resolve(url)
+        direct_ok = False
+        if isinstance(tg, dict) and "/dl/" in url:
+            hint = name or tg.get("name") or ("file_%d.bin" % (idx + 1))
+            safe = re.sub(r"[\\/:*?\"<>|]+", "_", hint)[:80]
+            out_name = "%02d_%s" % (idx + 1, safe)
+            label[0] = out_name
+            allw = tg.get("workers") or []
+            slot = None
+            try:
+                if len(allw) >= 2:
+                    slot = tg_slots.get()
+                    use_items = allw[slot::2]
+                else:
+                    use_items = allw
+                found = tg_direct_dl(tg, dest, out_name, t0,
+                                     progress_cb=cb, publish=False,
+                                     workers=use_items)
+            except Exception as e:
+                sys.stdout.write("batch TG direct crashed for %s: %r\n"
+                                 % (out_name, e))
+                sys.stdout.flush()
+                found = None
+            finally:
+                if slot is not None:
+                    tg_slots.put(slot)
+            if found and os.path.isfile(found) and os.path.getsize(found) > 0:
+                paths[idx] = found
+                direct_ok = True
+            else:
+                # The direct attempt may have reported bytes before it failed.
+                # Roll them back before the HTTP fallback starts so the
+                # aggregate counter never overstates the batch.
+                with lock:
+                    done_bytes[0] = max(0, done_bytes[0] - file_bytes[0])
+                file_bytes[0] = 0
+                sys.stdout.write("batch TG direct unavailable for %s, "
+                                 "falling back to relay\n" % label[0])
+                sys.stdout.flush()
+
+        if not direct_ok:
+            try:
+                src, fname, fsize, err = resolve(url)
+            except Exception as e:
+                errors[idx] = str(e)[:90]
+                return
             if err:
                 errors[idx] = str(err)[:90]
                 return
             if not fname:
-                fname = base
+                fname = name or ("file_%d.bin" % (idx + 1))
             if not fsize:
                 try:
                     fsize = int(spec.get("size") or 0)
@@ -3632,12 +3636,9 @@ def batch_download(files):
                     fsize = 0
             # every file gets its own slot, so two files with the same name
             # never fight over the same path
-            if fixed_label:
-                out_name = fixed_label
-            else:
-                safe = re.sub(r'[\\/:*?"<>|]+', "_", fname)[:80]
-                out_name = "%02d_%s" % (idx + 1, safe)
-                label = out_name
+            safe = re.sub(r"[\\/:*?\"<>|]+", "_", fname)[:80]
+            out_name = "%02d_%s" % (idx + 1, safe)
+            label[0] = out_name
 
             path = fast_parallel_dl(src, dest, out_name, fsize, t0, progress_cb=cb)
             if path and os.path.isfile(path):
@@ -3650,143 +3651,41 @@ def batch_download(files):
                 except Exception:
                     pass
                 errors[idx] = "download incomplete"
-        except Exception as e:
-            errors[idx] = str(e)[:90]
-        finally:
-            mark_done(label)
 
-    # Files without direct-TG coordinates go straight to the HTTP relay.
-    http_ex = ThreadPoolExecutor(max_workers=BATCH_DL_WORKERS)
-    http_futs = []
-    direct = []
-    for i, spec in enumerate(files):
-        tg = spec.get("tg")
-        if isinstance(tg, dict) and "/dl/" in (spec.get("url") or "") and (tg.get("workers") or []):
-            direct.append((i, spec))
-        else:
-            http_futs.append(http_ex.submit(http_file, i, spec))
+        with lock:
+            done_files[0] += 1
+            got = done_bytes[0]
+            fin = done_files[0]
+            last_file[0] = label[0]
+        el = max(0.001, time.time() - t0)
+        pct = int(got * 68 // total_bytes) if total_bytes else int(fin * 68 // max(1, len(files)))
+        tick("batch_download", min(pct, 68),
+             files_done=fin, files_total=len(files),
+             got=fs(got), total=fs(total_bytes) if total_bytes else "?",
+             speed=(fs(cur_rate[0]) + "/s") if cur_rate[0] > 0 else "-",
+             elapsed=ft(el), file=label[0],
+             batch_files="%d/%d" % (fin, len(files)),
+             batch_total=fs(total_bytes) if total_bytes else "?")
+
+    st("batch_download", 2, files_done=0, files_total=len(files),
+       got=fs(0), total=fs(total_bytes) if total_bytes else "?",
+       speed="-", elapsed="0s",
+       batch_files="0/%d" % len(files),
+       batch_total=fs(total_bytes) if total_bytes else "?")
 
     pub = threading.Thread(target=publisher, daemon=True)
     pub.start()
     try:
-        if direct:
-            # Pull one file at a time with every streaming token and all of
-            # their connections. Splitting a shared connection budget across
-            # two files cuts aggregate throughput well below the single-file
-            # rate; full-width sequential files stay near the connection cap.
-            slot_count = 1
-            ctx = multiprocessing.get_context("spawn")
-            pending = list(direct)
-            active = {}
-
-            def submit_for_slot(slot):
-                if not pending:
-                    return
-                idx, spec = pending.pop(0)
-                tg = spec.get("tg") or {}
-                allw = tg.get("workers") or []
-                if slot_count == 1:
-                    use_items = allw
-                elif len(allw) >= 2:
-                    use_items = allw[slot::slot_count]
-                else:
-                    use_items = allw
-                hint = spec.get("name") or tg.get("name") or ("file_%d.bin" % (idx + 1))
-                safe = re.sub(r'[\\/:*?"<>|]+', "_", hint)[:80]
-                out_name = "%02d_%s" % (idx + 1, safe)
-                prog_path = dest / (".tgprog_%d_%d" % (idx, time.time_ns()))
+        with ThreadPoolExecutor(max_workers=BATCH_DL_WORKERS) as ex:
+            futs = [ex.submit(one, i, spec) for i, spec in enumerate(files)]
+            for f in as_completed(futs):
                 try:
-                    prog_path.unlink(missing_ok=True)
-                except Exception:
-                    pass
-                stop_evt = threading.Event()
-
-                def monitor(prog_path=prog_path, out_name=out_name, stop_evt=stop_evt):
-                    last = 0
-                    while not stop_evt.is_set():
-                        try:
-                            cur = int(prog_path.read_text())
-                        except Exception:
-                            cur = last
-                        if cur > last:
-                            delta = cur - last
-                            last = cur
-                            with lock:
-                                done_bytes[0] += delta
-                                last_file[0] = out_name
-                                last_byte[0] = time.time()
-                        stop_evt.wait(0.25)
-                    try:
-                        cur = int(prog_path.read_text())
-                    except Exception:
-                        cur = last
-                    if cur > last:
-                        delta = cur - last
-                        with lock:
-                            done_bytes[0] += delta
-                            last_file[0] = out_name
-                            last_byte[0] = time.time()
-
-                mt = threading.Thread(target=monitor, daemon=True)
-                mt.start()
-                fut = pex.submit(_tg_direct_child, tg, str(dest), out_name,
-                                 use_items, t0, str(prog_path))
-                active[fut] = (idx, spec, slot, prog_path, mt, stop_evt, out_name)
-
-            with ProcessPoolExecutor(max_workers=slot_count, mp_context=ctx) as pex:
-                for s in range(slot_count):
-                    submit_for_slot(s)
-                while active:
-                    done, _ = wait(list(active.keys()), return_when=FIRST_COMPLETED)
-                    for fut in done:
-                        idx, spec, slot, prog_path, mt, stop_evt, out_name = active.pop(fut)
-                        try:
-                            found = fut.result()
-                        except Exception as e:
-                            sys.stdout.write("batch TG direct failed for %s: %r\n"
-                                             % (out_name, e))
-                            sys.stdout.flush()
-                            found = None
-                        stop_evt.set()
-                        mt.join(timeout=2)
-                        if found and os.path.isfile(found) and os.path.getsize(found) > 0:
-                            paths[idx] = found
-                            mark_done(out_name)
-                        else:
-                            # The direct attempt may have reported bytes before
-                            # it failed. Roll them back before the HTTP fallback
-                            # so the aggregate counter never overstates the batch.
-                            try:
-                                rep = int(prog_path.read_text())
-                            except Exception:
-                                rep = 0
-                            with lock:
-                                done_bytes[0] = max(0, done_bytes[0] - rep)
-                            if stop():
-                                mark_done(out_name)
-                            else:
-                                sys.stdout.write("batch TG direct unavailable for %s, "
-                                                 "falling back to relay\n" % out_name)
-                                sys.stdout.flush()
-                                http_futs.append(http_ex.submit(http_file, idx, spec, out_name))
-                        try:
-                            prog_path.unlink(missing_ok=True)
-                        except Exception:
-                            pass
-                        submit_for_slot(slot)
-
-        for f in http_futs:
-            try:
-                f.result()
-            except Exception as e:
-                sys.stdout.write("batch download failed: %s\n" % e)
-                sys.stdout.flush()
+                    f.result()
+                except Exception as e:
+                    sys.stdout.write("batch download failed: %s\n" % e)
+                    sys.stdout.flush()
     finally:
         stop_pub.set()
-        try:
-            http_ex.shutdown(wait=True)
-        except Exception:
-            pass
         time.sleep(0.1)
     if stop():
         return [], total_bytes, errors
