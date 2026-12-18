@@ -3670,10 +3670,11 @@ def batch_download(files):
     pub.start()
     try:
         if direct:
-            # Two files at once, each with its own process, its own CPU core
-            # and half of the streaming tokens. One process per file avoids
-            # two Telethon event loops fighting over the Python GIL.
-            slot_count = 2 if len(direct) >= 2 else 1
+            # Pull one file at a time with every streaming token and all of
+            # their connections. Splitting a shared connection budget across
+            # two files cuts aggregate throughput well below the single-file
+            # rate; full-width sequential files stay near the connection cap.
+            slot_count = 1
             ctx = multiprocessing.get_context("spawn")
             pending = list(direct)
             active = {}
