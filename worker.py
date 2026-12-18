@@ -634,14 +634,21 @@ def resolve(url):
             re.sub(r'[\\/:*?"<>|]+', "_", pick["name"])[:100],
             int(pick.get("size") or 0), None)
 
-def tg_direct_dl(tg, dest, fname, t0):
+def tg_direct_dl(tg, dest, fname, t0, progress_cb=None, publish=True,
+                 workers=None, conns=None):
     """Pull the archive straight from Telegram's file DC.
 
     The bot resolves the document once per streaming token (Telegram scopes
     access_hash/file_reference to the account) and seals those coordinates
     into the task. Each token opens several independent MTProto connections
     to the file DC, so the runner reads from Telegram at datacenter speed
-    instead of through the host's long-haul relay link."""
+    instead of through the host's long-haul relay link.
+
+    progress_cb, when given, receives the number of bytes just written. The
+    batch downloader uses it to publish one aggregate line for the whole set
+    and passes publish=False so this per-file reporter never clobbers it.
+    batch partitions the token list and connection count across concurrent
+    files so the total MTProto connection count stays bounded."""
     import asyncio, base64, threading
     from telethon import TelegramClient, errors as tg_errors
     from telethon.sessions import StringSession
@@ -652,10 +659,11 @@ def tg_direct_dl(tg, dest, fname, t0):
     api_id = int(os.environ.get("TG_API_ID") or tg.get("api_id") or 0)
     api_hash = os.environ.get("TG_API_HASH") or tg.get("api_hash") or ""
     size = int(tg.get("size") or 0)
-    items = tg.get("workers") or []
+    items = workers if workers is not None else (tg.get("workers") or [])
     if size <= 0 or not items or not api_id or not api_hash:
         return None
-    conns_per = int(os.environ.get("TG_CONNS_PER_TOKEN") or 4)
+    conns_per = int(conns if conns is not None else
+                    (os.environ.get("TG_CONNS_PER_TOKEN") or 4))
     chunk = 1 << 20
     nchunks = (size + chunk - 1) // chunk
     dest = Path(dest); dest.mkdir(parents=True, exist_ok=True)
@@ -823,6 +831,7 @@ def tg_direct_dl(tg, dest, fname, t0):
                 except Exception: pass
 
     done_evt = threading.Event()
+    reported = [0]
 
     def reporter():
         last_t = time.time(); last_d = 0
@@ -834,10 +843,17 @@ def tg_direct_dl(tg, dest, fname, t0):
                 continue
             spd = max(0.0, (d - last_d) / max(1e-6, now_t - last_t))
             last_t, last_d = now_t, d
-            pct_dl = 4 + int(d * 26 // max(1, size))
-            st("download", pct_dl, got=fs(d), total=fs(size),
-               speed=fs(spd) + "/s", elapsed=ft(now_t - t0), file=out_name, size=size,
-               engine="telegram-direct (%d conns)" % total_conns[0])
+            if progress_cb is not None and d > reported[0]:
+                try:
+                    progress_cb(d - reported[0])
+                except Exception:
+                    pass
+                reported[0] = d
+            if publish:
+                pct_dl = 4 + int(d * 26 // max(1, size))
+                st("download", pct_dl, got=fs(d), total=fs(size),
+                   speed=fs(spd) + "/s", elapsed=ft(now_t - t0), file=out_name, size=size,
+                   engine="telegram-direct (%d conns)" % total_conns[0])
 
     rep = threading.Thread(target=reporter, daemon=True)
     rep.start()
@@ -858,6 +874,12 @@ def tg_direct_dl(tg, dest, fname, t0):
     finally:
         done_evt.set()
         rep.join(timeout=2)
+        if progress_cb is not None and state["done"] > reported[0]:
+            try:
+                progress_cb(state["done"] - reported[0])
+            except Exception:
+                pass
+            reported[0] = state["done"]
         try: os.close(fd)
         except Exception: pass
     for k, v in list(errs.items())[:8]:
@@ -869,7 +891,8 @@ def tg_direct_dl(tg, dest, fname, t0):
         try: tgt.unlink(missing_ok=True)
         except Exception: pass
         return None
-    st("download", 30, got=fs(size), total=fs(size), elapsed=ft(time.time() - t0), file=out_name, size=size)
+    if publish:
+        st("download", 30, got=fs(size), total=fs(size), elapsed=ft(time.time() - t0), file=out_name, size=size)
     return str(tgt)
 
 def download(url):
@@ -2531,9 +2554,23 @@ def finish(task, stage, **extra):
         if CHAT:
             try:
                 tot_elapsed = ft(time.time() - (PB[2] or time.time()))
-                is_vps = task.get("kind") in ("vps_promox", "vps_check")
+                is_vps = task.get("kind") in ("vps_promox", "vps_check",
+                                              "vps_virtl", "vps_verify")
+                is_auth = task.get("kind") == "auth"
                 is_batch = task.get("kind") == "batch"
-                if is_batch:
+                if is_auth:
+                    lines = [
+                        "✦ <b>Task Complete ✅</b>",
+                        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
+                        "📦 <b>Status:</b> Auth check completed",
+                        f"🔎 <b>Total:</b> <code>{extra.get('total', 0)}</code>",
+                        f"✅ <b>Valid:</b> <code>{extra.get('valid', 0)}</code>",
+                        f"❌ <b>Bad:</b> <code>{extra.get('bad', 0)}</code>",
+                        f"⚠️ <b>Errors:</b> <code>{extra.get('errors', 0)}</code>",
+                        f"⏱ <b>Elapsed:</b> <code>{tot_elapsed}</code>",
+                        "🖥 <b>Runner:</b> <code>github-runner</code>",
+                    ]
+                elif is_batch:
                     mode = task.get("mode") or "-"
                     lines = [
                         "✦ <b>Task Complete ✅</b>",
@@ -3074,6 +3111,52 @@ def tg_pull(fid, path):
 def _vps_pct(done, total, base=2, span=96):
     return base + (done * span // total if total else 0)
 
+def unpack_auths(src, root, pwds=None):
+    """Collect auth JSON files from a zip, an archive, or a single JSON file.
+
+    Returns the paths written under root. Any JSON member of a zip is kept
+    (the bot's /auth accepts a zip of auth.json files); other archives are
+    extracted with the normal extractor and every .json file is collected."""
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    src = str(src)
+    out = []
+    try:
+        if zipfile.is_zipfile(src):
+            with zipfile.ZipFile(src) as z:
+                for inf in z.infolist():
+                    if inf.is_dir():
+                        continue
+                    n = inf.filename
+                    if not n.lower().endswith(".json"):
+                        continue
+                    rel = os.path.normpath(n).lstrip("/\\")
+                    if rel.startswith(".."):
+                        rel = os.path.basename(n)
+                    destp = root / rel
+                    destp.parent.mkdir(parents=True, exist_ok=True)
+                    destp.write_bytes(z.read(inf))
+                    out.append(destp)
+            return out
+        head = b""
+        try:
+            with open(src, "rb") as fh:
+                head = fh.read(4096).lstrip()
+        except Exception:
+            pass
+        if head.startswith(b"{"):
+            destp = root / "auth.json"
+            shutil.copyfile(src, destp)
+            return [destp]
+        ok, _why = extract(Path(src), root, pwds or [])
+        if ok:
+            out = [p for p in root.rglob("*")
+                   if p.is_file() and p.name.lower().endswith(".json")]
+        return out
+    except Exception as e:
+        sys.stdout.write("auth unpack: %s\n" % e); sys.stdout.flush()
+        return out
+
 def process_vps(task):
     """/vps_promox and /vps_check on this runner — one clean VM per job."""
     global CHAT
@@ -3148,10 +3231,17 @@ def process_vps(task):
         return
 
     if kind == "vps_check":
-        if not task.get("file_id"):
+        if task.get("url"):
+            arc = download(task["url"])
+            if arc is None:
+                finish(task, "error", err=_state.get("err") or "download failed")
+                return
+            path = str(arc)
+        elif task.get("file_id"):
+            path = tg_pull(task["file_id"], str(WORK / "vps_check_src.dat"))
+        else:
             finish(task, "error", err="no results file — reply to one with /vps_check")
             return
-        path = tg_pull(task["file_id"], str(WORK / "vps_check_src.dat"))
         entries = vps_hits(path)
         if not entries:
             finish(task, "error", err="no panel url:user:pass lines in that file")
@@ -3316,6 +3406,37 @@ def process_vps(task):
                working=len(valid))
         return
 
+    if kind == "auth":
+        if task.get("url"):
+            arc = download(task["url"])
+            if arc is None:
+                finish(task, "error", err=_state.get("err") or "download failed")
+                return
+            src = str(arc)
+        elif task.get("file_id"):
+            src = tg_pull(task["file_id"], str(WORK / "auth_src.dat"))
+        else:
+            finish(task, "error", err="no auth file — reply to one with /auth")
+            return
+
+        root = WORK / "auth_ex"
+        shutil.rmtree(root, ignore_errors=True)
+        auths = unpack_auths(src, root, task.get("passwords") or [])
+        if not auths:
+            finish(task, "error", err="no auth.json files in that file")
+            return
+
+        st("authcheck", 93, auth_total=len(auths), checked=0, live=0,
+           expired=0, dead=0, err=0, proxies=0)
+        ck = check_auths(auths)
+        shutil.rmtree(WORK, ignore_errors=True)
+        st("done", 100, job=task.get("job"), vm=SPECS)
+        finish(task, "done", total=ck.get("ck_total", len(auths)),
+               valid=ck.get("ck_live", 0), bad=ck.get("ck_dead", 0),
+               errors=ck.get("ck_err", 0),
+               sent=1 if ck.get("ck_zip") else 0, **ck)
+        return
+
     finish(task, "error", err="unknown vps kind %r" % kind)
 
 # ── batch mode (/batch_files): many files, one operation over all of them ───
@@ -3393,6 +3514,11 @@ def batch_download(files):
     stop_pub = threading.Event()
     # The rate the card shows: measured over the last couple of seconds.
     cur_rate = [0.0]
+    # At most two batch files pull from Telegram at once and each gets half of
+    # the streaming tokens, keeping the total MTProto connection count bounded.
+    tg_slots = queue.Queue()
+    for _slot in range(2):
+        tg_slots.put(_slot)
 
     def publisher():
         """One aggregate progress line for the whole set.
@@ -3442,55 +3568,102 @@ def batch_download(files):
         if not url:
             return
         name = spec.get("name") or ""
-        try:
-            src, fname, fsize, err = resolve(url)
-        except Exception as e:
-            errors[idx] = str(e)[:90]
-            return
-        if err:
-            errors[idx] = str(err)[:90]
-            return
-        if not fname:
-            fname = name or ("file_%d.bin" % (idx + 1))
-        if not fsize:
-            try:
-                fsize = int(spec.get("size") or 0)
-            except Exception:
-                fsize = 0
-        # every file gets its own slot, so two files with the same name never
-        # fight over the same path
-        safe = re.sub(r"[\\/:*?\"<>|]+", "_", fname)[:80]
-        out_name = "%02d_%s" % (idx + 1, safe)
+        tg = spec.get("tg")
+        file_bytes = [0]
+        label = [name or ("file_%d.bin" % (idx + 1))]
 
-        def cb(n, _i=idx):
+        def cb(n):
             with lock:
                 done_bytes[0] += n
-                last_file[0] = out_name
+                file_bytes[0] += n
+                last_file[0] = label[0]
                 last_byte[0] = time.time()
 
-        path = fast_parallel_dl(src, dest, out_name, fsize, t0, progress_cb=cb)
-        if path and os.path.isfile(path):
-            paths[idx] = path
-        else:
-            # The download did not complete. The file on disk has the right
-            # length but holes in it, so it must not be scanned.
+        direct_ok = False
+        if isinstance(tg, dict) and "/dl/" in url:
+            hint = name or tg.get("name") or ("file_%d.bin" % (idx + 1))
+            safe = re.sub(r"[\\/:*?\"<>|]+", "_", hint)[:80]
+            out_name = "%02d_%s" % (idx + 1, safe)
+            label[0] = out_name
+            allw = tg.get("workers") or []
+            slot = None
             try:
-                (dest / out_name).unlink(missing_ok=True)
-            except Exception:
-                pass
-            errors[idx] = "download incomplete"
+                if len(allw) >= 2:
+                    slot = tg_slots.get()
+                    use_items = allw[slot::2]
+                else:
+                    use_items = allw
+                found = tg_direct_dl(tg, dest, out_name, t0,
+                                     progress_cb=cb, publish=False,
+                                     workers=use_items)
+            except Exception as e:
+                sys.stdout.write("batch TG direct crashed for %s: %r\n"
+                                 % (out_name, e))
+                sys.stdout.flush()
+                found = None
+            finally:
+                if slot is not None:
+                    tg_slots.put(slot)
+            if found and os.path.isfile(found) and os.path.getsize(found) > 0:
+                paths[idx] = found
+                direct_ok = True
+            else:
+                # The direct attempt may have reported bytes before it failed.
+                # Roll them back before the HTTP fallback starts so the
+                # aggregate counter never overstates the batch.
+                with lock:
+                    done_bytes[0] = max(0, done_bytes[0] - file_bytes[0])
+                file_bytes[0] = 0
+                sys.stdout.write("batch TG direct unavailable for %s, "
+                                 "falling back to relay\n" % label[0])
+                sys.stdout.flush()
+
+        if not direct_ok:
+            try:
+                src, fname, fsize, err = resolve(url)
+            except Exception as e:
+                errors[idx] = str(e)[:90]
+                return
+            if err:
+                errors[idx] = str(err)[:90]
+                return
+            if not fname:
+                fname = name or ("file_%d.bin" % (idx + 1))
+            if not fsize:
+                try:
+                    fsize = int(spec.get("size") or 0)
+                except Exception:
+                    fsize = 0
+            # every file gets its own slot, so two files with the same name
+            # never fight over the same path
+            safe = re.sub(r"[\\/:*?\"<>|]+", "_", fname)[:80]
+            out_name = "%02d_%s" % (idx + 1, safe)
+            label[0] = out_name
+
+            path = fast_parallel_dl(src, dest, out_name, fsize, t0, progress_cb=cb)
+            if path and os.path.isfile(path):
+                paths[idx] = path
+            else:
+                # The download did not complete. The file on disk has the
+                # right length but holes in it, so it must not be scanned.
+                try:
+                    (dest / out_name).unlink(missing_ok=True)
+                except Exception:
+                    pass
+                errors[idx] = "download incomplete"
+
         with lock:
             done_files[0] += 1
             got = done_bytes[0]
             fin = done_files[0]
-            last_file[0] = out_name
+            last_file[0] = label[0]
         el = max(0.001, time.time() - t0)
         pct = int(got * 68 // total_bytes) if total_bytes else int(fin * 68 // max(1, len(files)))
         tick("batch_download", min(pct, 68),
              files_done=fin, files_total=len(files),
              got=fs(got), total=fs(total_bytes) if total_bytes else "?",
              speed=(fs(cur_rate[0]) + "/s") if cur_rate[0] > 0 else "-",
-             elapsed=ft(el), file=out_name,
+             elapsed=ft(el), file=label[0],
              batch_files="%d/%d" % (fin, len(files)),
              batch_total=fs(total_bytes) if total_bytes else "?")
 
@@ -3692,6 +3865,117 @@ def batch_extract(task, paths, total_bytes=0):
            bytes=total_bytes, mode=task.get("mode"), **ck)
 
 
+def batch_login(task, paths, virtl=False, total_bytes=0):
+    """Log into every extracted panel entry of a batch in one job."""
+    t0 = time.time()
+    label = "VPS VIRTUALIZER VERIFY" if virtl else "VPS CHECK"
+    hits = _batch_hits(paths, virtl=virtl)
+    if not hits:
+        finish(task, "error", err="no %s panel lines in the batch"
+               % ("virtualizer" if virtl else "proxmox"))
+        return
+    login = virtl_login if virtl else vps_login
+    workers = VIRTL_CHECKS if virtl else VPS_CHECKS
+    st("vps_login", 72, total=len(hits), valid=0, bad=0, errors=0)
+    valid, bad, err = [], [], []
+    done = [0]
+
+    def _check(item):
+        src, e = item
+        res = login(e)
+        status, note = res[0], res[1]
+        vps = res[2] if len(res) > 2 else 0
+        done[0] += 1
+        if status == "valid":
+            valid.append((src, e, note, vps))
+        elif status == "bad":
+            bad.append((src, e, note))
+        else:
+            err.append((src, e, note))
+        tick("vps_login", 72 + min(done[0] * 24 // max(1, len(hits)), 24),
+             total=len(hits), valid=len(valid), bad=len(bad), errors=len(err),
+             threads=workers,
+             speed="%0.1f/s" % (done[0] / max(0.5, time.time() - t0)),
+             elapsed=ft(time.time() - t0))
+
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        list(ex.map(_check, hits))
+    if stop():
+        finish(task, "cancelled")
+        return
+
+    if virtl:
+        rp = OUT / "vps_verify_results.txt"
+        withvps = [x for x in valid if x[3] > 0]
+        rp.write_text(
+            "=== VPS VIRTUALIZER VERIFY — BATCH SUMMARY ===\n"
+            "Files   : %d\nEntries : %d\nValid   : %d\nValid+VPS: %d\n"
+            "Bad     : %d\nErrors  : %d\nDate    : %s\n\n"
+            "=== VALID OK ===\n%s\n=== VALID WITH VPS (>0) ===\n%s\n"
+            "=== BAD ===\n%s\n=== ERROR ===\n%s\n" % (
+                len(paths), len(hits), len(valid), len(withvps), len(bad), len(err),
+                time.strftime("%Y-%m-%d %H:%M:%S"),
+                "".join("%s:%s:%s  (vps=%d)  [%s]\n" % (e[0], e[1], e[2], v, src)
+                        for (src, e, _n, v) in valid),
+                "".join("%s:%s:%s  (vps=%d)  [%s]\n" % (e[0], e[1], e[2], v, src)
+                        for (src, e, _n, v) in withvps),
+                "".join("%s:%s:%s  (%s)  [%s]\n" % (e[0], e[1], e[2], n, src)
+                        for (src, e, n) in bad),
+                "".join("%s:%s:%s  (%s)  [%s]\n" % (e[0], e[1], e[2], n, src)
+                        for (src, e, n) in err)))
+    else:
+        rp = OUT / "vps_check_results.txt"
+        rp.write_text(
+            "=== VPS PROXMOX CHECK — BATCH SUMMARY ===\n"
+            "Files   : %d\nEntries : %d\nValid   : %d\nBad     : %d\n"
+            "Errors  : %d\nDate    : %s\n\n"
+            "=== VALID OK ===\n%s\n=== BAD ===\n%s\n=== ERROR ===\n%s\n" % (
+                len(paths), len(hits), len(valid), len(bad), len(err),
+                time.strftime("%Y-%m-%d %H:%M:%S"),
+                "".join("%s:%s:%s  (%s)  [%s]\n" % (e[0], e[1], e[2], n, src)
+                        for (src, e, n, _v) in valid),
+                "".join("%s:%s:%s  (%s)  [%s]\n" % (e[0], e[1], e[2], n, src)
+                        for (src, e, n) in bad),
+                "".join("%s:%s:%s  (%s)  [%s]\n" % (e[0], e[1], e[2], n, src)
+                        for (src, e, n) in err)))
+
+    st("vps_pack", 99, total=len(hits), valid=len(valid))
+    sent = upload(str(rp), "%s — valid %s / bad %s / errors %s from %s files"
+                  % (label, len(valid), len(bad), len(err), len(paths)))
+    wf = write_working(str(OUT / ("vps_verify_working.txt" if virtl
+                                  else "vps_check_working.txt")),
+                       [x[1] for x in valid], label)
+    if wf:
+        upload(wf, "✅ %s — %s working panels" % (label, len(valid)))
+    finish(task, "done", files=len(paths), bytes=total_bytes,
+           mode=task.get("mode"), total=len(hits), valid=len(valid),
+           bad=len(bad), errors=len(err), reach=len(valid),
+           sent=1 if sent else 0, working=len(valid))
+
+
+def batch_auth(task, paths, total_bytes=0):
+    """Run the proxy auth check over every auth JSON file of a batch."""
+    root = WORK / "auth_batch"
+    shutil.rmtree(root, ignore_errors=True)
+    auths = []
+    for i, p in enumerate(paths):
+        got = unpack_auths(p, root / ("f%02d" % (i + 1)),
+                           task.get("passwords") or [])
+        auths.extend(got)
+    if not auths:
+        finish(task, "error", err="no auth.json files in the batch")
+        return
+    st("authcheck", 72, auth_total=len(auths), checked=0, live=0,
+       expired=0, dead=0, err=0, proxies=0)
+    ck = check_auths(auths)
+    shutil.rmtree(WORK, ignore_errors=True)
+    st("done", 100, job=task.get("job"), vm=SPECS)
+    finish(task, "done", files=len(paths), bytes=total_bytes,
+           mode=task.get("mode"), total=ck.get("ck_total", len(auths)),
+           valid=ck.get("ck_live", 0), bad=ck.get("ck_dead", 0),
+           sent=1 if ck.get("ck_zip") else 0, **ck)
+
+
 def process_batch(task):
     """One operation over every file of the batch."""
     global CHAT
@@ -3722,6 +4006,12 @@ def process_batch(task):
         batch_panels(task, paths, virtl=False, total_bytes=total_bytes)
     elif mode == "vps_virtl":
         batch_panels(task, paths, virtl=True, total_bytes=total_bytes)
+    elif mode == "vps_check":
+        batch_login(task, paths, virtl=False, total_bytes=total_bytes)
+    elif mode == "vps_verify":
+        batch_login(task, paths, virtl=True, total_bytes=total_bytes)
+    elif mode == "auth":
+        batch_auth(task, paths, total_bytes=total_bytes)
     elif mode == "extract":
         batch_extract(task, paths, total_bytes=total_bytes)
     else:
@@ -3944,7 +4234,7 @@ def main():
     task = dict(_TASK_) if _TASK_ else {}
     if task.get("url") and task.get("fallback_url"):
         task["url"] = prefer_direct(task.get("url"), task.get("fallback_url"))
-    if task.get("kind") in ("vps_promox", "vps_check", "vps_virtl", "vps_verify"):
+    if task.get("kind") in ("vps_promox", "vps_check", "vps_virtl", "vps_verify", "auth"):
         process_vps(task)
         return
     if task.get("kind") == "batch":
