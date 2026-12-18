@@ -226,6 +226,13 @@ def stage_panel(p: dict) -> str:
         lines.append(f"🗂 {det}")
         if p.get("auth") is not None:
             lines.append(f"🔑 {code(p.get('auth'))} auth.json found")
+    elif stage == "scan":
+        if p.get("msg"):
+            lines.append(f"⏳ {code(p['msg'])}")
+        if p.get("file"):
+            lines.append(f"🏷 {code(p['file'])}")
+        if isinstance(p.get("got"), int):
+            lines.append(f"🔑 {bold('Found')} {code(p.get('got', 0))} combos")
 
     if stage == "authcheck" and p.get("auth_total"):
         tot_a = p.get("auth_total") or 1
@@ -3818,14 +3825,17 @@ def batch_direct_tg(jobs, slot_count=3, progress_cb=None, on_file_done=None):
 
         async def make_sender(cli, dc):
             last = None
-            for i in range(5):
+            for i in range(4):
                 if state["cancel"] or state["abort"] or stop():
                     return None
                 try:
-                    return await cli._create_exported_sender(dc)
+                    return await asyncio.wait_for(
+                        cli._create_exported_sender(dc), timeout=8)
                 except tg_errors.FloodWaitError as e:
                     last = e
-                    await asyncio.sleep(min(e.seconds + 0.5, 12))
+                    await asyncio.sleep(min(e.seconds + 0.5, 8))
+                except asyncio.CancelledError:
+                    raise
                 except Exception as e:
                     last = e
                     await asyncio.sleep(0.3 * (i + 1))
@@ -3837,17 +3847,20 @@ def batch_direct_tg(jobs, slot_count=3, progress_cb=None, on_file_done=None):
             sess = tg_sessions.get(tok)
             if not sess:
                 return None
+            # connection_retries=1 so one unreachable token cannot sit in
+            # Telethon's retry loop for minutes while the others download.
             cli = TelegramClient(StringSession(sess), api_id, api_hash,
-                                 timeout=8, retry_delay=0.5)
+                                 timeout=8, retry_delay=1,
+                                 connection_retries=1)
             try:
-                await cli.connect()
-                await cli.get_me()
+                await asyncio.wait_for(cli.connect(), timeout=10)
+                await asyncio.wait_for(cli.get_me(), timeout=5)
                 return tok, cli
             except Exception as e:
                 sys.stdout.write("batch TG auth skipped (%s): %r\n" % (tok[-6:], e))
                 sys.stdout.flush()
                 try:
-                    await cli.disconnect()
+                    await asyncio.wait_for(cli.disconnect(), timeout=3)
                 except Exception:
                     pass
                 return None
@@ -3933,11 +3946,29 @@ def batch_direct_tg(jobs, slot_count=3, progress_cb=None, on_file_done=None):
                 senders.append((tok, dc, cli, s))
                 tasks.append(asyncio.create_task(worker(tok, dc, cli, s)))
 
-        await asyncio.gather(*[
-            add_conns(tok, cli, dc)
+        add_tasks = [
+            asyncio.create_task(add_conns(tok, cli, dc))
             for tok, cli in clients.items()
             for dc in sorted(need.get(tok, {1}))
-        ], return_exceptions=True)
+        ]
+        if add_tasks:
+            # Workers start pulling as soon as the first sender exists. Never
+            # block the whole batch on one slow token/sender: once every file
+            # is already downloaded a straggler connection must not keep the
+            # job in the download phase.
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*add_tasks, return_exceptions=True),
+                    timeout=15)
+            except asyncio.TimeoutError:
+                sys.stdout.write(
+                    "batch TG: sender setup still running after 15s — continuing with %d connections\n"
+                    % len(senders))
+                sys.stdout.flush()
+                for t in add_tasks:
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(*add_tasks, return_exceptions=True)
         sys.stdout.write("batch TG direct: %d files, %d tokens, %d connections (slots=%d)\n"
                          % (len(pending) + len(active), len(clients), len(senders), slot_count))
         sys.stdout.flush()
@@ -3947,16 +3978,24 @@ def batch_direct_tg(jobs, slot_count=3, progress_cb=None, on_file_done=None):
             return
 
         try:
-            await asyncio.gather(*tasks, return_exceptions=True)
+            while True:
+                pending_tasks = [t for t in tasks if not t.done()]
+                if not pending_tasks:
+                    break
+                await asyncio.gather(*pending_tasks, return_exceptions=True)
         finally:
-            for _tok, _dc, _cli, snd in senders:
+            dis = [snd.disconnect() for _tok, _dc, _cli, snd in senders]
+            if dis:
                 try:
-                    await snd.disconnect()
+                    await asyncio.wait_for(
+                        asyncio.gather(*dis, return_exceptions=True), timeout=8)
                 except Exception:
                     pass
-            for cli in clients.values():
+            dis2 = [cli.disconnect() for cli in clients.values()]
+            if dis2:
                 try:
-                    await cli.disconnect()
+                    await asyncio.wait_for(
+                        asyncio.gather(*dis2, return_exceptions=True), timeout=8)
                 except Exception:
                     pass
         for job in list(active):
@@ -4563,18 +4602,23 @@ def batch_login(task, paths, virtl=False, total_bytes=0):
 
 def batch_ssh_extract(task, paths, total_bytes=0):
     """Extract the port 22 / 2222 SSH combos from every file of a batch."""
+    # The download card fields are stale from here on; clear them so the
+    # scan card shows the scan, not the finished download.
+    for k in ("got", "total", "speed", "elapsed", "file", "batch_total",
+              "batch_files", "files_done", "files_total", "note"):
+        _state.pop(k, None)
     seen, hits = set(), []
     total_files = max(1, len(paths))
     for fi, p in enumerate(paths):
         st("scan", 70 + fi * 26 // total_files,
            msg="filtering ssh combos (streamed)…", file=Path(p).name,
-           files_done=fi, files_total=len(paths), got=len(hits))
+           got=len(hits))
         for e in ssh_extract_file(p):
             if e[0] in seen:
                 continue
             seen.add(e[0])
             hits.append(e)
-    st("scan", 97, msg="packing ssh combos…", total=len(hits))
+    st("scan", 97, msg="packing ssh combos…", got=len(hits))
     if not hits:
         finish(task, "error", err="no ssh :22 / :2222 combos in the batch")
         return
