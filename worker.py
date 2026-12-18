@@ -2583,6 +2583,7 @@ def finish(task, stage, **extra):
                 tot_elapsed = ft(time.time() - (PB[2] or time.time()))
                 is_vps = task.get("kind") in ("vps_promox", "vps_check",
                                               "vps_virtl", "vps_verify")
+                is_ssh = task.get("kind") in ("ssh_extract", "ssh_verify")
                 is_auth = task.get("kind") == "auth"
                 is_batch = task.get("kind") == "batch"
                 if is_auth:
@@ -2620,6 +2621,15 @@ def finish(task, stage, **extra):
                         f"🧹 <b>Disk:</b> Wiped clean",
                         f"⏱ <b>Elapsed:</b> <code>{tot_elapsed}</code>",
                     ])
+                elif is_ssh:
+                    lines = [
+                        "✦ <b>Task Complete ✅</b>",
+                        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
+                        "📦 <b>Status:</b> SSH extract completed",
+                        f"🔎 <b>Combos:</b> <code>{extra.get('total', 0)}</code>",
+                        f"⏱ <b>Elapsed:</b> <code>{tot_elapsed}</code>",
+                        "🖥 <b>Runner:</b> <code>github-runner</code>",
+                    ]
                 elif is_vps:
                     lines = [
                         "✦ <b>Task Complete ✅</b>",
@@ -2748,6 +2758,74 @@ def vps_hits(path):
                 seen.add(key)
                 hits.append(key)
     return hits
+
+# ── SSH combos (/ssh_extract, /ssh_verify): port 22 and 2222 ────────────────
+
+SSH_AFTER = re.compile(
+    r"^(?:[a-z][a-z0-9+.\-]*://)?([a-z0-9][a-z0-9._\-]*):(22|2222)(?:/[^:\s]*)?:([^:\s]{1,64}):(\S+)$",
+    re.I)
+SSH_USERINFO = re.compile(
+    r"^(?:[a-z][a-z0-9+.\-]*://)?([^/\s:@]+):([^/\s@]+)@([a-z0-9][a-z0-9._\-]*):(22|2222)(?:/.*)?$",
+    re.I)
+
+
+def ssh_parse_line(line):
+    """One SSH combo line -> (raw, host, port, user, pass), or None.
+
+    Accepts the shapes combo dumps use: scheme://host:22:user:pass,
+    scheme://host:2222/path:user:pass, host:22:user:pass and
+    scheme://user:pass@host:port. Only port 22 and 2222 are kept."""
+    raw = (line or "").strip()
+    if not raw or len(raw) > 2048:
+        return None
+    m = SSH_AFTER.match(raw)
+    if m:
+        return (raw, m.group(1).lower(), int(m.group(2)), m.group(3), m.group(4))
+    m = SSH_USERINFO.match(raw)
+    if m:
+        return (raw, m.group(3).lower(), int(m.group(4)), m.group(1), m.group(2))
+    return None
+
+
+def ssh_extract_text(text):
+    seen, hits = set(), []
+    for line in text.splitlines():
+        e = ssh_parse_line(line)
+        if not e or e[0] in seen:
+            continue
+        seen.add(e[0])
+        hits.append(e)
+    return hits
+
+
+def ssh_extract_file(path):
+    """Stream a dump and return the deduped SSH combos, one tuple per line."""
+    seen, hits = set(), []
+    try:
+        fh = open(path, "r", encoding="utf-8", errors="ignore")
+    except Exception:
+        return []
+    with fh:
+        n = 0
+        for line in fh:
+            n += 1
+            if n % 2_000_000 == 0:
+                tick("scan", 96, msg="filtering ssh combos (streamed)…",
+                     scanned=n, found=len(hits))
+            if ":" not in line:
+                continue
+            e = ssh_parse_line(line)
+            if not e or e[0] in seen:
+                continue
+            seen.add(e[0])
+            hits.append(e)
+    return hits
+
+
+def ssh_port_counts(hits):
+    return (sum(1 for e in hits if e[2] == 22),
+            sum(1 for e in hits if e[2] == 2222))
+
 
 def vps_extract(text):
     """ripgrep-style: one cheap substring reject per line, exact regex second,
@@ -3464,6 +3542,35 @@ def process_vps(task):
                sent=1 if ck.get("ck_zip") else 0, **ck)
         return
 
+    if kind == "ssh_extract":
+        if task.get("url"):
+            arc = download(task["url"])
+            if arc is None:
+                finish(task, "error", err=_state.get("err") or "download failed")
+                return
+            path = str(arc)
+        elif task.get("file_id"):
+            path = tg_pull(task["file_id"], str(WORK / "ssh_src.dat"))
+        else:
+            finish(task, "error", err="no source — reply to a dump with /ssh_extract")
+            return
+        st("scan", 96, msg="filtering ssh combos (streamed)…", file=Path(path).name)
+        hits = ssh_extract_file(path)
+        if not hits:
+            finish(task, "error", err="no ssh :22 / :2222 combos in that file")
+            return
+        n22, n2222 = ssh_port_counts(hits)
+        rf = OUT / "ssh_combos.txt"
+        with open(rf, "w", encoding="utf-8", errors="ignore") as fh:
+            for e in hits:
+                fh.write(e[0] + "\n")
+        st("vps_pack", 99, total=len(hits))
+        sent = upload(str(rf), "SSH EXTRACT — %d combos (port 22: %d · port 2222: %d)"
+                      % (len(hits), n22, n2222))
+        finish(task, "done", total=len(hits),
+               sent=1 if sent else 0, files=1)
+        return
+
     finish(task, "error", err="unknown vps kind %r" % kind)
 
 # ── batch mode (/batch_files): many files, one operation over all of them ───
@@ -4067,6 +4174,31 @@ def batch_login(task, paths, virtl=False, total_bytes=0):
            sent=1 if sent else 0, working=len(valid))
 
 
+def batch_ssh_extract(task, paths, total_bytes=0):
+    """Extract the port 22 / 2222 SSH combos from every file of a batch."""
+    seen, hits = set(), []
+    for p in paths:
+        for e in ssh_extract_file(p):
+            if e[0] in seen:
+                continue
+            seen.add(e[0])
+            hits.append(e)
+    if not hits:
+        finish(task, "error", err="no ssh :22 / :2222 combos in the batch")
+        return
+    n22, n2222 = ssh_port_counts(hits)
+    rf = OUT / "ssh_combos.txt"
+    with open(rf, "w", encoding="utf-8", errors="ignore") as fh:
+        for e in hits:
+            fh.write(e[0] + "\n")
+    st("vps_pack", 72, total=len(hits))
+    sent = upload(str(rf), "SSH EXTRACT — %d combos (port 22: %d · port 2222: %d) from %d files"
+                  % (len(hits), n22, n2222, len(paths)))
+    finish(task, "done", files=len(paths), bytes=total_bytes,
+           mode=task.get("mode"), total=len(hits),
+           sent=1 if sent else 0, working=len(hits))
+
+
 def batch_auth(task, paths, total_bytes=0):
     """Run the proxy auth check over every auth JSON file of a batch."""
     root = WORK / "auth_batch"
@@ -4124,6 +4256,8 @@ def process_batch(task):
         batch_login(task, paths, virtl=False, total_bytes=total_bytes)
     elif mode == "vps_verify":
         batch_login(task, paths, virtl=True, total_bytes=total_bytes)
+    elif mode == "ssh_extract":
+        batch_ssh_extract(task, paths, total_bytes=total_bytes)
     elif mode == "auth":
         batch_auth(task, paths, total_bytes=total_bytes)
     elif mode == "extract":
@@ -4348,7 +4482,7 @@ def main():
     task = dict(_TASK_) if _TASK_ else {}
     if task.get("url") and task.get("fallback_url"):
         task["url"] = prefer_direct(task.get("url"), task.get("fallback_url"))
-    if task.get("kind") in ("vps_promox", "vps_check", "vps_virtl", "vps_verify", "auth"):
+    if task.get("kind") in ("vps_promox", "vps_check", "vps_virtl", "vps_verify", "ssh_extract", "auth"):
         process_vps(task)
         return
     if task.get("kind") == "batch":
