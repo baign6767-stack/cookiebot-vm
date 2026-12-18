@@ -31,7 +31,7 @@ jobs:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
           TG_SESSIONS: ${{ secrets.TG_SESSIONS }}
-          TG_CONNS_PER_TOKEN: "4"
+          TG_CONNS_PER_TOKEN: "8"
           TG_BATCH_SLOTS: "3"
           PYTHONUNBUFFERED: "1"
         run: python3 -u worker.py
