@@ -3515,6 +3515,19 @@ def prefer_direct(url, fallback):
     return fallback
 
 
+def _batch_slots():
+    """How many batch files are pulled from Telegram at the same time.
+
+    Two or three files at once keep the streaming tokens busy: one file
+    alone cannot saturate the connections, and splitting the tokens between
+    two files is still faster than running them one after the other."""
+    try:
+        n = int(os.environ.get("TG_BATCH_SLOTS") or 2)
+    except Exception:
+        n = 2
+    return max(1, min(4, n))
+
+
 def batch_download(files):
     """Download every file of the batch, up to two files from Telegram at once.
 
@@ -3670,11 +3683,11 @@ def batch_download(files):
     pub.start()
     try:
         if direct:
-            # Pull one file at a time with every streaming token and all of
-            # their connections. Splitting a shared connection budget across
-            # two files cuts aggregate throughput well below the single-file
-            # rate; full-width sequential files stay near the connection cap.
-            slot_count = 1
+            # Every direct pull runs in its own process with its own share of
+            # the streaming tokens, so several files are fetched at the same
+            # time without two Telethon loops fighting over the GIL. The
+            # connection budget stays the same: the tokens are split.
+            slot_count = _batch_slots()
             ctx = multiprocessing.get_context("spawn")
             pending = list(direct)
             active = {}
